@@ -217,6 +217,19 @@ func (*DefaultDispatcher) Close() error {
 	return nil
 }
 
+// requiresUserPath reports whether the connection needs XrayR's user checks
+// or accounting. Keep this in sync with getLink and decorateDispatchLink.
+func (d *DefaultDispatcher) requiresUserPath(inbound *session.Inbound) bool {
+	if inbound == nil || inbound.User == nil || inbound.User.Email == "" {
+		return false
+	}
+	if !d.Limiter.IsStaticInbound(inbound.Tag) {
+		return true
+	}
+	p := d.policy.ForLevel(inbound.User.Level)
+	return p.Stats.UserUplink || p.Stats.UserDownlink
+}
+
 func (d *DefaultDispatcher) getLink(ctx context.Context) (*transport.Link, *transport.Link, error) {
 	opt := pipe.OptionsFromContext(ctx)
 	uplinkReader, uplinkWriter := pipe.New(opt...)
@@ -238,6 +251,7 @@ func (d *DefaultDispatcher) getLink(ctx context.Context) (*transport.Link, *tran
 		user = sessionInbound.User
 	}
 
+	// Keep these wrapper conditions in sync with requiresUserPath.
 	if user != nil && len(user.Email) > 0 {
 		managed := !d.Limiter.IsStaticInbound(sessionInbound.Tag)
 		if managed {
@@ -420,6 +434,7 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 // Dispatch to links supplied directly by inbounds such as Hysteria 2.
 func (d *DefaultDispatcher) decorateDispatchLink(ctx context.Context, link *transport.Link) error {
 	inbound := session.InboundFromContext(ctx)
+	// Keep these wrapper conditions in sync with requiresUserPath.
 	if inbound == nil || inbound.User == nil || inbound.User.Email == "" {
 		return nil
 	}
@@ -590,5 +605,10 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
 		log.Record(accessMessage)
 	}
 
+	if sessionInbound != nil && sessionInbound.CanSpliceCopy != 3 && d.requiresUserPath(sessionInbound) {
+		// Core's splice shortcut bypasses user accounting, rate limits and
+		// revocation checks. Vision still supports raw I/O through the link.
+		sessionInbound.CanSpliceCopy = 3
+	}
 	handler.Dispatch(ctx, link)
 }
