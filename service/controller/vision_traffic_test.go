@@ -2,6 +2,7 @@ package controller
 
 import (
 	"bytes"
+	"context"
 	"crypto/ecdh"
 	"crypto/rand"
 	"crypto/tls"
@@ -16,7 +17,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -25,101 +28,233 @@ import (
 	"github.com/HoshinoNeko/XrayR/api/sspanel"
 	"github.com/HoshinoNeko/XrayR/app/mydispatcher"
 	"github.com/HoshinoNeko/XrayR/common/mylego"
+	applog "github.com/xtls/xray-core/app/log"
+	xctx "github.com/xtls/xray-core/common/ctx"
+	xlog "github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/platform"
 	"github.com/xtls/xray-core/common/protocol/tls/cert"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/core"
+	"github.com/xtls/xray-core/features/outbound"
 	"github.com/xtls/xray-core/infra/conf"
 	"github.com/xtls/xray-core/proxy/vless"
+	"github.com/xtls/xray-core/transport"
 )
 
-func TestVisionTrafficReports(t *testing.T) {
-	t.Setenv(platform.UseFreedomSplice, "enable")
-	for _, security := range []string{"tls", "reality"} {
-		t.Run(security, func(t *testing.T) {
-			fixture := newVisionTest(t, security, 3600)
-			want := fixture.transfer(t)
-			c := fixture.controller
-			c.stateMu.Lock()
-			err := c.flushTrafficCounters()
-			up, down, _, _ := c.getTraffic(c.buildUserTag(&api.UserInfo{UID: fixture.userID}))
-			retryErr := c.flushTrafficCounters()
-			c.stateMu.Unlock()
-			if err != nil {
-				t.Fatal(err)
-			}
-			if retryErr != nil {
-				t.Fatal(retryErr)
-			}
-			// Check the counters before the TCP connection closes.
-			if up < want || down < want || up > want+32768 || down > want+32768 {
-				t.Fatalf("accounted %d up / %d down for %d bytes each way", up, down, want)
-			}
-			if fixture.uploaded.Load() != up || fixture.downloaded.Load() != down {
-				t.Fatalf("panel got %d up / %d down; counters were %d up / %d down",
-					fixture.uploaded.Load(), fixture.downloaded.Load(), up, down)
-			}
-			t.Logf("payload %d bytes each way, reported %d up / %d down while connected", want, up, down)
-		})
+// Only the controller test binary can select the control expectations. The CI
+// script also removes the splice guard from that binary via a temporary overlay.
+var visionSpliceMode = "fixed"
+
+const visionSpliceRecord = 2176
+
+type visionCase struct {
+	recordSize  int
+	controlSkip string
+	revoke      bool
+	chain       bool
+	speedMbps   int
+	download    int
+}
+
+func runVisionCases(t *testing.T, cases []visionCase, run func(*testing.T, *visionTest)) {
+	t.Helper()
+	if runtime.GOOS != "linux" {
+		t.Skip("Vision splice regression requires the Linux TCP splice path")
 	}
+	for _, security := range []string{"tls", "reality"} {
+		for _, tc := range cases {
+			name := fmt.Sprintf("%s/%d", security, tc.recordSize)
+			if tc.chain {
+				name += "/chain"
+			}
+			t.Run(name, func(t *testing.T) {
+				if visionSpliceMode == "control" && tc.controlSkip != "" {
+					t.Skip(tc.controlSkip)
+				}
+				splice := "enable"
+				if tc.chain {
+					// A Vision outbound can splice even with freedom splice off.
+					splice = "disable"
+				}
+				t.Setenv(platform.UseFreedomSplice, splice)
+				f := newVisionTest(t, security, tc)
+				run(t, f)
+			})
+		}
+	}
+}
+
+var visionTrafficCases = []visionCase{
+	{recordSize: visionSpliceRecord},
+	{recordSize: 8704, controlSkip: "known not to trigger splice in this fixture: a TLS record exceeds the core TCP read buffer"},
+	{recordSize: 16384},
+	{recordSize: visionSpliceRecord, chain: true},
+}
+
+func TestVisionTrafficReports(t *testing.T) {
+	runVisionCases(t, visionTrafficCases, func(t *testing.T, f *visionTest) {
+		want := f.transfer(t, 1<<20)
+		f.checkSplice(t)
+		c := f.controller
+		c.stateMu.Lock()
+		err := c.flushTrafficCounters()
+		up, down, _, _ := c.getTraffic(c.buildUserTag(&api.UserInfo{UID: f.userID}))
+		retryErr := c.flushTrafficCounters()
+		c.stateMu.Unlock()
+		if err := errors.Join(err, retryErr); err != nil {
+			t.Fatal(err)
+		}
+		if f.uploaded.Load() != up || f.downloaded.Load() != down {
+			t.Fatalf("panel got %d up / %d down; counters were %d up / %d down",
+				f.uploaded.Load(), f.downloaded.Load(), up, down)
+		}
+		if visionSpliceMode == "control" {
+			if up < want || down <= 0 || down >= want/10 {
+				t.Fatalf("splice path not exercised; test is invalid: payload %d, accounted %d up / %d down", want, up, down)
+			}
+		} else if up < want || down < want || up > want+32768 || down > want+32768 {
+			t.Fatalf("accounted %d up / %d down for %d bytes each way", up, down, want)
+		}
+		t.Logf("%s: payload %d bytes each way, reported %d up / %d down while connected", visionSpliceMode, want, up, down)
+	})
 }
 
 func TestVisionRevocationClosesConnection(t *testing.T) {
-	t.Setenv(platform.UseFreedomSplice, "enable")
-	for _, security := range []string{"tls", "reality"} {
-		t.Run(security, func(t *testing.T) {
-			fixture := newVisionTest(t, security, 1)
-			fixture.transfer(t)
-
-			// Put the origin in send-only mode. Once the user is removed, no
-			// client write can independently catch the revocation on uplink.
-			fixture.exchange(t, make([]byte, len(visionPayload)))
-			fixture.revoked.Store(true)
-			c := fixture.controller
-			deadline := time.Now().Add(10 * time.Second)
-			for {
-				c.stateMu.Lock()
-				removed := c.userList != nil && len(*c.userList) == 0
-				c.stateMu.Unlock()
-				if removed {
-					break
-				}
-				if time.Now().After(deadline) {
-					t.Fatal("controller did not apply the empty SSPanel user list")
-				}
-				time.Sleep(10 * time.Millisecond)
-			}
-
-			_ = fixture.conn.SetReadDeadline(time.Now().Add(5 * time.Second))
-			close(fixture.sendAfterRevocation)
-			var b [1]byte
-			n, err := fixture.conn.Read(b[:])
-			if n != 0 || err == nil {
-				t.Fatalf("revoked connection still received downlink data: %d bytes, %v", n, err)
-			}
-			var netErr net.Error
-			if errors.As(err, &netErr) && netErr.Timeout() {
-				t.Fatalf("revoked connection did not close: %v", err)
-			}
-			t.Logf("existing connection closed after SSPanel removed user: %v", err)
-		})
+	cases := append([]visionCase(nil), visionTrafficCases...)
+	for i := range cases {
+		cases[i].revoke = true
 	}
+	runVisionCases(t, cases, func(t *testing.T, f *visionTest) {
+		f.transfer(t, 64<<10)
+		f.checkSplice(t)
+		// After this request the origin sends without further client writes.
+		f.exchange(t, make([]byte, len(f.payload)), make([]byte, len(f.payload)))
+		f.revoked.Store(true)
+		c := f.controller
+		deadline := time.Now().Add(10 * time.Second)
+		for {
+			c.stateMu.Lock()
+			removed := c.userList != nil && len(*c.userList) == 0
+			c.stateMu.Unlock()
+			if removed {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("controller did not apply the empty SSPanel user list")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+
+		_ = f.conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		close(f.sendFromOrigin)
+		var b [1]byte
+		n, err := f.conn.Read(b[:])
+		f.checkSplice(t)
+		if visionSpliceMode == "control" {
+			if n != 1 || err != nil {
+				t.Fatalf("splice path not exercised; test is invalid: revoked stream read %d bytes, %v", n, err)
+			}
+			t.Log("control: revoked stream still received downlink")
+			return
+		}
+		var netErr net.Error
+		if n != 0 || err == nil || (errors.As(err, &netErr) && netErr.Timeout()) {
+			t.Fatalf("revoked connection did not close: read %d bytes, %v", n, err)
+		}
+		t.Logf("fixed: existing connection closed after SSPanel removed user: %v", err)
+	})
 }
 
-// Keep each application record smaller than the core's TCP read buffer so
-// Vision can recognize a complete TLS record and enter direct copy.
-var visionPayload = bytes.Repeat([]byte("vision accounting"), 128)
+func TestVisionRateLimitWithoutStats(t *testing.T) {
+	const (
+		bytesPerSecond = 1_000_000
+		download       = 4_000_000
+	)
+	runVisionCases(t, []visionCase{{recordSize: visionSpliceRecord, speedMbps: 8, download: download}}, func(t *testing.T, f *visionTest) {
+		f.transfer(t, 64<<10)
+		f.checkSplice(t)
+		f.exchange(t, make([]byte, len(f.payload)), make([]byte, len(f.payload)))
+		_ = f.conn.SetReadDeadline(time.Now().Add(15 * time.Second))
+		start := time.Now()
+		close(f.sendFromOrigin)
+		if _, err := io.CopyN(io.Discard, f.conn, download); err != nil {
+			t.Fatal(err)
+		}
+		elapsed := time.Since(start)
+		f.checkSplice(t)
+		// The limiter grants an initial burst of one second of traffic.
+		// Even with a full bucket, this transfer needs roughly 3 seconds.
+		minimum := 7 * time.Duration(download-bytesPerSecond) * time.Second / (10 * bytesPerSecond)
+		if visionSpliceMode == "control" {
+			if elapsed >= minimum/2 {
+				t.Fatalf("splice path not exercised; test is invalid: control rate still limited (%v)", elapsed)
+			}
+		} else if elapsed < minimum {
+			t.Fatalf("rate limit bypassed: downloaded %d bytes in %v, expected at least %v", download, elapsed, minimum)
+		}
+		up, down, _, _ := f.controller.getTraffic(f.controller.buildUserTag(&api.UserInfo{UID: f.userID}))
+		if up != 0 || down != 0 || f.uploaded.Load() != 0 || f.downloaded.Load() != 0 {
+			t.Fatal("user stats were active during the rate-only test")
+		}
+		t.Logf("%s: %d bytes at configured %d bytes/s, user stats off, took %v", visionSpliceMode, download, bytesPerSecond, elapsed)
+	})
+}
 
 type visionTest struct {
 	controller           *Controller
 	conn                 *tls.Conn
 	userID               int
+	payload              []byte
 	uploaded, downloaded atomic.Int64
 	revoked              atomic.Bool
-	sendAfterRevocation  chan struct{}
+	sendFromOrigin       chan struct{}
+	outboundSession      atomic.Uint32
+	spliced              atomic.Bool
 }
 
-func newVisionTest(t *testing.T, security string, updatePeriodic int) *visionTest {
+type visionOutbound struct {
+	outbound.Handler
+	session *atomic.Uint32
+}
+
+func (h visionOutbound) Dispatch(ctx context.Context, link *transport.Link) {
+	h.session.Store(uint32(xctx.IDFromContext(ctx)))
+	h.Handler.Dispatch(ctx, link)
+}
+
+type visionSpliceLog struct {
+	xlog.SeverityLogger
+	fixture *visionTest
+}
+
+func (l visionSpliceLog) Severity() xlog.Severity { return xlog.Severity_Debug }
+
+func (l visionSpliceLog) Handle(msg xlog.Message) {
+	if event, ok := msg.(*xlog.GeneralMessage); ok && event.Severity == xlog.Severity_Debug {
+		if id := l.fixture.outboundSession.Load(); id != 0 {
+			want := fmt.Sprintf("[%d] proxy: CopyRawConn splice", id)
+			if strings.Contains(event.String(), want) {
+				l.fixture.spliced.Store(true)
+			}
+		}
+	}
+	l.SeverityLogger.Handle(msg)
+}
+
+func (f *visionTest) checkSplice(t *testing.T) {
+	t.Helper()
+	if f.outboundSession.Load() == 0 {
+		t.Fatal("could not identify the XrayR outbound session")
+	}
+	if visionSpliceMode == "control" && !f.spliced.Load() {
+		t.Fatal("splice path not exercised; test is invalid: missing XrayR outbound splice log")
+	}
+	if visionSpliceMode != "control" && f.spliced.Load() {
+		t.Fatal("protected XrayR connection entered splice")
+	}
+}
+
+func newVisionTest(t *testing.T, security string, tc visionCase) *visionTest {
 	t.Helper()
 	const (
 		userID   = 123
@@ -128,7 +263,7 @@ func newVisionTest(t *testing.T, security string, updatePeriodic int) *visionTes
 		sni      = "vision.test"
 		shortID  = "0123456789abcdef"
 	)
-	fixture := &visionTest{userID: userID, sendAfterRevocation: make(chan struct{})}
+	fixture := &visionTest{userID: userID, sendFromOrigin: make(chan struct{}), payload: bytes.Repeat([]byte{0x5a}, tc.recordSize)}
 	certificate, fingerprint := cert.MustGenerate(nil, cert.DNSNames(sni))
 	certPEM, keyPEM := certificate.ToPEM()
 	keyPair, err := tls.X509KeyPair(certPEM, keyPEM)
@@ -156,7 +291,7 @@ func newVisionTest(t *testing.T, security string, updatePeriodic int) *visionTes
 			go func() {
 				defer conn.Close()
 				_ = conn.SetDeadline(time.Now().Add(30 * time.Second))
-				message := make([]byte, len(visionPayload))
+				message := make([]byte, len(fixture.payload))
 				for {
 					if _, err := io.ReadFull(conn, message); err != nil {
 						return
@@ -166,8 +301,15 @@ func newVisionTest(t *testing.T, security string, updatePeriodic int) *visionTes
 					}
 					if message[0] == 0 {
 						select {
-						case <-fixture.sendAfterRevocation:
-							_, _ = conn.Write(visionPayload)
+						case <-fixture.sendFromOrigin:
+							remaining := max(len(fixture.payload), tc.download)
+							for remaining > 0 {
+								n, err := conn.Write(fixture.payload[:min(remaining, len(fixture.payload))])
+								if err != nil {
+									break
+								}
+								remaining -= n
+							}
 							// Keep the origin open so the test can distinguish
 							// revocation from normal upstream EOF.
 							<-stopEcho
@@ -224,7 +366,7 @@ func newVisionTest(t *testing.T, security string, updatePeriodic int) *visionTes
 			if fixture.revoked.Load() {
 				data = []any{}
 			} else {
-				data = []any{map[string]any{"id": userID, "uuid": userUUID}}
+				data = []any{map[string]any{"id": userID, "uuid": userUUID, "node_speedlimit": tc.speedMbps}}
 			}
 		case "/mod_mu/users/aliveip":
 		case "/mod_mu/users/traffic":
@@ -253,8 +395,13 @@ func newVisionTest(t *testing.T, security string, updatePeriodic int) *visionTes
 	}))
 	t.Cleanup(panel.Close)
 
-	server := startVisionTestCore(t, `{"log":{"loglevel":"warning"},"stats":{},
-		"policy":{"levels":{"0":{"statsUserUplink":true,"statsUserDownlink":true}}}}`, true)
+	stats := tc.speedMbps == 0
+	server := startVisionTestCore(t, fmt.Sprintf(`{"log":{"loglevel":"warning"},"stats":{},
+		"policy":{"levels":{"0":{"statsUserUplink":%t,"statsUserDownlink":%t}}}}`, stats, stats), true)
+	updatePeriodic := 3600
+	if tc.revoke {
+		updatePeriodic = 1
+	}
 	c := New(server, sspanel.New(&api.Config{
 		APIHost: panel.URL, NodeID: nodeID, NodeType: "V2ray",
 	}), &Config{
@@ -271,28 +418,49 @@ func newVisionTest(t *testing.T, security string, updatePeriodic int) *visionTes
 			t.Error(err)
 		}
 	})
-	// The test destination is on loopback, which the default freedom rules reject.
+	// Force the test destination through a locally controlled outbound.
 	echoSettings := json.RawMessage(`{"finalRules":[{"action":"allow","ip":["127.0.0.1/32"]}]}`)
-	echoOutbound, err := (&conf.OutboundDetourConfig{Tag: c.Tag, Protocol: "freedom", Settings: &echoSettings}).Build()
+	detour := conf.OutboundDetourConfig{Tag: c.Tag, Protocol: "freedom", Settings: &echoSettings}
+	if tc.chain {
+		downstreamPort := visionTestPort(t)
+		startVisionTestCore(t, fmt.Sprintf(`{"log":{"loglevel":"warning"},
+			"inbounds":[{"listen":"127.0.0.1","port":%d,"protocol":"vless",
+			"settings":{"clients":[{"id":%q,"flow":%q}],"decryption":"none"},
+			"streamSettings":{"network":"tcp","security":"tls","tlsSettings":{"certificates":
+			[{"certificateFile":%q,"keyFile":%q}]}}}],
+			"outbounds":[{"protocol":"freedom","settings":%s}]}`,
+			downstreamPort, userUUID, vless.XRV, certFile, keyFile, echoSettings), false)
+		detour = makeVisionOutbound(t, c.Tag, downstreamPort, userUUID, map[string]any{
+			"network": "tcp", "security": "tls", "tlsSettings": map[string]any{
+				"serverName": sni, "pinnedPeerCertSha256": fmt.Sprintf("%x", fingerprint),
+			},
+		})
+	}
+	built, err := detour.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler, err := core.CreateObject(server, built)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := c.removeOutbound(c.Tag); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.addOutbound(echoOutbound); err != nil {
+	if err := c.obm.AddHandler(context.Background(), visionOutbound{Handler: handler.(outbound.Handler), session: &fixture.outboundSession}); err != nil {
 		t.Fatal(err)
 	}
-	stream, err := json.Marshal(clientStream)
+	clientOutbound, err := json.Marshal(visionOutboundJSON("", nodePort, userUUID, clientStream))
 	if err != nil {
 		t.Fatal(err)
 	}
-	startVisionTestCore(t, fmt.Sprintf(`{"log":{"loglevel":"warning"},
+	client := startVisionTestCore(t, fmt.Sprintf(`{"log":{"loglevel":"warning"},
 		"inbounds":[{"listen":"127.0.0.1","port":%d,"protocol":"dokodemo-door",
 		"settings":{"address":"127.0.0.1","port":%d,"network":"tcp"}}],
-		"outbounds":[{"protocol":"vless","settings":{"address":"127.0.0.1","port":%d,
-		"id":%q,"encryption":"none","flow":%q},"streamSettings":%s}]}`,
-		clientPort, echo.Addr().(*net.TCPAddr).Port, nodePort, userUUID, vless.XRV, stream), false)
+		"outbounds":[%s]}`, clientPort, echo.Addr().(*net.TCPAddr).Port, clientOutbound), false)
+	logger := client.GetFeature((*applog.Instance)(nil)).(xlog.SeverityLogger)
+	xlog.RegisterHandler(visionSpliceLog{SeverityLogger: logger, fixture: fixture})
+	t.Cleanup(func() { xlog.RegisterHandler(logger) })
 
 	conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", clientPort), 3*time.Second)
 	if err != nil {
@@ -310,21 +478,39 @@ func newVisionTest(t *testing.T, security string, updatePeriodic int) *visionTes
 	return fixture
 }
 
-func (f *visionTest) transfer(t *testing.T) int64 {
-	t.Helper()
-	received := make([]byte, len(visionPayload))
-	for range 512 {
-		f.exchangeInto(t, visionPayload, received)
+func visionOutboundJSON(tag string, port int, user string, stream map[string]any) map[string]any {
+	return map[string]any{
+		"tag": tag, "protocol": "vless", "streamSettings": stream,
+		"settings": map[string]any{
+			"address": "127.0.0.1", "port": port, "id": user, "encryption": "none", "flow": vless.XRV,
+		},
 	}
-	return int64(512 * len(visionPayload))
 }
 
-func (f *visionTest) exchange(t *testing.T, payload []byte) {
+func makeVisionOutbound(t *testing.T, tag string, port int, user string, stream map[string]any) conf.OutboundDetourConfig {
 	t.Helper()
-	f.exchangeInto(t, payload, make([]byte, len(payload)))
+	raw, err := json.Marshal(visionOutboundJSON(tag, port, user, stream))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var config conf.OutboundDetourConfig
+	if err := json.Unmarshal(raw, &config); err != nil {
+		t.Fatal(err)
+	}
+	return config
 }
 
-func (f *visionTest) exchangeInto(t *testing.T, payload, received []byte) {
+func (f *visionTest) transfer(t *testing.T, minimum int) int64 {
+	t.Helper()
+	received := make([]byte, len(f.payload))
+	writes := (minimum + len(f.payload) - 1) / len(f.payload)
+	for range writes {
+		f.exchange(t, f.payload, received)
+	}
+	return int64(writes * len(f.payload))
+}
+
+func (f *visionTest) exchange(t *testing.T, payload, received []byte) {
 	t.Helper()
 	if _, err := f.conn.Write(payload); err != nil {
 		t.Fatal(err)

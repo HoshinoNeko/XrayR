@@ -11,7 +11,7 @@ esac
 go test -mod=readonly -tags "$tags" \
   ./common/mylego ./common/limiter ./common/porthopping \
   ./api/sspanel ./service/controller ./app/mydispatcher ./panel \
-  -run '^(TestMinimal.*|TestCertMonitor.*|TestLazy.*|TestStaticInbound.*|TestReaddedUser.*|TestRemovedUser.*|TestExistingConnection.*|TestBufferedReader.*|TestSniffingTimeout.*|TestStatsWriter|TestCustom.*|TestParseCustom.*|TestPanel.*|TestParsePorts.*|TestFirewallFamilies|TestDualStack.*|TestConcreteListener.*|TestInvalidConfiguration.*|TestResolveConfigPrecedence|TestGetNodeInfoHysteria2Contract|TestParseDisabledNode|TestSubtractTrafficAfterIdempotentRetry|TestKeepConnectUserLimitWinsOverLocalNodeLimit|TestTrafficMultipleFailuresDoNotDoubleBill|TestNodeConfigPortForms|TestNodeAndUsersAlwaysRefetchedForRecovery|Test_merge|Test_needRenewal|TestHysteriaBasicConnectivity|TestHysteriaLifecycleAndTCPForwarding|TestSplice.*|TestVisionTrafficReports|TestVisionRevocationClosesConnection)$' \
+  -run '^(TestMinimal.*|TestCertMonitor.*|TestLazy.*|TestStaticInbound.*|TestReaddedUser.*|TestRemovedUser.*|TestExistingConnection.*|TestBufferedReader.*|TestSniffingTimeout.*|TestCustom.*|TestParseCustom.*|TestPanel.*|TestParsePorts.*|TestFirewallFamilies|TestDualStack.*|TestConcreteListener.*|TestInvalidConfiguration.*|TestResolveConfigPrecedence|TestGetNodeInfoHysteria2Contract|TestParseDisabledNode|TestSubtractTrafficAfterIdempotentRetry|TestKeepConnectUserLimitWinsOverLocalNodeLimit|TestTrafficMultipleFailuresDoNotDoubleBill|TestNodeConfigPortForms|TestNodeAndUsersAlwaysRefetchedForRecovery|Test_merge|Test_needRenewal|TestHysteriaBasicConnectivity|TestHysteriaLifecycleAndTCPForwarding)$' \
   -count=1 -timeout=120s
 
 # Protocol-level large datagrams are independent of host UDP size limits.
@@ -26,3 +26,5 @@ go test -mod=readonly \
 CGO_ENABLED=1 go test -mod=readonly -race \
   github.com/xtls/xray-core/transport/internet/tls \
   -run '^TestCertificateSnapshot.*$' -count=1 -timeout=90s
+
+bash "$(dirname "$0")/vision-splice-regression.sh" "$tags"
