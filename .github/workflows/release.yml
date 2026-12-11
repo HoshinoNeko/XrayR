@@ -40,6 +40,7 @@ jobs:
     outputs:
       release_id: ${{ steps.release.outputs.release_id }}
     steps:
+      - uses: actions/checkout@v4
       - name: Create a draft only after regression and platform checks pass
         id: release
         uses: actions/github-script@v7
@@ -55,6 +56,7 @@ jobs:
                 throw new Error(`Refusing to overwrite existing release ${tag}`);
               }
             } else {
+              const notes = require('node:fs').readFileSync('docs/release-v0.9.8.md', 'utf8').trim();
               ({data: release} = await github.rest.repos.createRelease({
                 ...context.repo,
                 tag_name: tag,
@@ -62,17 +64,7 @@ jobs:
                 name: `XrayR ${tag}`,
                 draft: true,
                 prerelease: false,
-                body: [
-                  marker,
-                  '## Security update',
-                  '- Updates the patched HoshinoNeko/Xray-core dependency to v26.10.31.',
-                  '- Disables MPTCP by default while retaining TLS certificate snapshot and Hysteria2 UDP integrity fixes.',
-                  '- Includes full and minimal binaries; supported full binaries use UPX --best --lzma.',
-                  '',
-                  'Disabling MPTCP reduces the demonstrated attack surface; it does not repair CVE-2026-98432 in the kernel. Update the host Linux/Android kernel as well.',
-                  '',
-                  'Published only after security regressions, cross-platform build checks, and all release asset builds succeed.'
-                ].join('\n')
+                body: `${marker}\n\n${notes}`
               }));
             }
             core.setOutput('release_id', String(release.id));
