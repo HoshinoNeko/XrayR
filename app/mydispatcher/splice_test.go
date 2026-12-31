@@ -7,13 +7,12 @@ import (
 
 	"github.com/HoshinoNeko/XrayR/common/limiter"
 	"github.com/HoshinoNeko/XrayR/common/rule"
+	"github.com/xtls/xray-core/app/outbound"
+	"github.com/xtls/xray-core/app/policy"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/outbound"
-	"github.com/xtls/xray-core/features/policy"
-	"github.com/xtls/xray-core/transport"
 )
 
 func TestSpliceRequiresUserPath(t *testing.T) {
@@ -67,7 +66,7 @@ func TestSpliceRequiresUserPath(t *testing.T) {
 				}
 				// Use a differently wrapped writer to ensure the policy, not its
 				// concrete writer type, determines whether splice is allowed.
-				link := &transport.Link{Writer: buf.Discard}
+				link := &buf.Link{Writer: buf.Discard}
 				d.routedDispatch(ctx, link, net.TCPDestination(net.LocalHostIP, 443))
 				if !called {
 					t.Fatal("outbound was not dispatched")
@@ -78,7 +77,6 @@ func TestSpliceRequiresUserPath(t *testing.T) {
 }
 
 type spliceTestPolicy struct {
-	policy.Manager
 	stats policy.Stats
 }
 
@@ -96,4 +94,4 @@ type spliceTestOutbound struct {
 	dispatch func(context.Context)
 }
 
-func (h spliceTestOutbound) Dispatch(ctx context.Context, _ *transport.Link) { h.dispatch(ctx) }
+func (h spliceTestOutbound) Dispatch(ctx context.Context, _ *buf.Link) { h.dispatch(ctx) }

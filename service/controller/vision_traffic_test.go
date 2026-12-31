@@ -28,17 +28,16 @@ import (
 	"github.com/HoshinoNeko/XrayR/api/sspanel"
 	"github.com/HoshinoNeko/XrayR/app/mydispatcher"
 	"github.com/HoshinoNeko/XrayR/common/mylego"
-	applog "github.com/xtls/xray-core/app/log"
+	"github.com/xtls/xray-core/app/outbound"
+	proxyman "github.com/xtls/xray-core/app/proxyman/outbound"
+	"github.com/xtls/xray-core/common/buf"
 	xctx "github.com/xtls/xray-core/common/ctx"
 	xlog "github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/platform"
 	"github.com/xtls/xray-core/common/protocol/tls/cert"
-	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/outbound"
 	"github.com/xtls/xray-core/infra/conf"
 	"github.com/xtls/xray-core/proxy/vless"
-	"github.com/xtls/xray-core/transport"
 )
 
 // Only the controller test binary can select the control expectations. The CI
@@ -48,12 +47,12 @@ var visionSpliceMode = "fixed"
 const visionSpliceRecord = 2176
 
 type visionCase struct {
-	recordSize  int
-	controlSkip string
-	revoke      bool
-	chain       bool
-	speedMbps   int
-	download    int
+	recordSize int
+
+	revoke    bool
+	chain     bool
+	speedMbps int
+	download  int
 }
 
 func runVisionCases(t *testing.T, cases []visionCase, run func(*testing.T, *visionTest)) {
@@ -68,9 +67,6 @@ func runVisionCases(t *testing.T, cases []visionCase, run func(*testing.T, *visi
 				name += "/chain"
 			}
 			t.Run(name, func(t *testing.T) {
-				if visionSpliceMode == "control" && tc.controlSkip != "" {
-					t.Skip(tc.controlSkip)
-				}
 				splice := "enable"
 				if tc.chain {
 					// A Vision outbound can splice even with freedom splice off.
@@ -86,7 +82,7 @@ func runVisionCases(t *testing.T, cases []visionCase, run func(*testing.T, *visi
 
 var visionTrafficCases = []visionCase{
 	{recordSize: visionSpliceRecord},
-	{recordSize: 8704, controlSkip: "known not to trigger splice in this fixture: a TLS record exceeds the core TCP read buffer"},
+	{recordSize: 8704},
 	{recordSize: 16384},
 	{recordSize: visionSpliceRecord, chain: true},
 }
@@ -130,38 +126,88 @@ func TestVisionRevocationClosesConnection(t *testing.T) {
 		// After this request the origin sends without further client writes.
 		f.exchange(t, make([]byte, len(f.payload)), make([]byte, len(f.payload)))
 		f.revoked.Store(true)
-		c := f.controller
-		deadline := time.Now().Add(10 * time.Second)
-		for {
-			c.stateMu.Lock()
-			removed := c.userList != nil && len(*c.userList) == 0
-			c.stateMu.Unlock()
-			if removed {
-				break
-			}
-			if time.Now().After(deadline) {
-				t.Fatal("controller did not apply the empty SSPanel user list")
-			}
-			time.Sleep(10 * time.Millisecond)
-		}
+		f.waitForUsers(t, 0)
 
+		_ = f.conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		close(f.sendFromOrigin)
+		// The Core account context is cancelled asynchronously. A spliced
+		// control can deliver an in-flight record before it disconnects.
+		// The protected path must reject every post-removal byte.
+		n, err := io.Copy(io.Discard, f.conn)
+		f.checkSplice(t)
+		var netErr net.Error
+		if (visionSpliceMode != "control" && n != 0) || (errors.As(err, &netErr) && netErr.Timeout()) {
+			t.Fatalf("revoked connection read %d bytes, terminal error %v", n, err)
+		}
+		t.Logf("%s: disconnected after SSPanel removal, received %d bytes, terminal error %v", visionSpliceMode, n, err)
+
+		// Restore the same UUID through the periodic API poll. Reconnect using
+		// the original client and ensure the first session is not billed twice.
+		if len(f.payload) != visionSpliceRecord {
+			return
+		}
+		f.revoked.Store(false)
+		f.waitForUsers(t, 1)
+		c := f.controller
+		beforeUp, beforeDown := f.uploaded.Load(), f.downloaded.Load()
+		f.spliced.Store(false)
+		f.outboundSession.Store(0)
+		f.conn = f.dial()
+		want := f.transfer(t, 64<<10)
+		f.checkSplice(t)
+		c.stateMu.Lock()
+		err = c.flushTrafficCounters()
+		up, down := f.uploaded.Load()-beforeUp, f.downloaded.Load()-beforeDown
+		c.stateMu.Unlock()
+		if err != nil || up < want || up > want+32768 || down <= 0 || down > want+32768 ||
+			(visionSpliceMode != "control" && down < want) {
+			t.Fatalf("re-added user: payload %d, charged %d up / %d down, error %v", want, up, down, err)
+		}
+	})
+}
+
+func (f *visionTest) waitForUsers(t *testing.T, want int) {
+	t.Helper()
+	c := f.controller
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); {
+		c.stateMu.Lock()
+		ready := c.userList != nil && len(*c.userList) == want
+		c.stateMu.Unlock()
+		if ready {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("controller did not apply SSPanel list of %d users", want)
+}
+
+// Isolate XrayR's own revocation from the Core account cancellation above.
+// Without the guard, the existing splice must bypass the revoked limiter.
+func TestVisionLimiterRevocation(t *testing.T) {
+	runVisionCases(t, []visionCase{{recordSize: visionSpliceRecord}}, func(t *testing.T, f *visionTest) {
+		f.transfer(t, 64<<10)
+		f.checkSplice(t)
+		f.exchange(t, make([]byte, len(f.payload)), make([]byte, len(f.payload)))
+		c := f.controller
+		tag := c.buildUserTag(&api.UserInfo{UID: f.userID})
+		if err := c.dispatcher.Limiter.RemoveInboundUsers(c.Tag, []string{tag}); err != nil {
+			t.Fatal(err)
+		}
 		_ = f.conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 		close(f.sendFromOrigin)
 		var b [1]byte
 		n, err := f.conn.Read(b[:])
 		f.checkSplice(t)
 		if visionSpliceMode == "control" {
-			if n != 1 || err != nil {
-				t.Fatalf("splice path not exercised; test is invalid: revoked stream read %d bytes, %v", n, err)
+			if n != 1 || err != nil || b[0] != f.payload[0] {
+				t.Fatalf("control did not bypass revoked limiter: %d bytes, %v", n, err)
 			}
-			t.Log("control: revoked stream still received downlink")
 			return
 		}
 		var netErr net.Error
 		if n != 0 || err == nil || (errors.As(err, &netErr) && netErr.Timeout()) {
-			t.Fatalf("revoked connection did not close: read %d bytes, %v", n, err)
+			t.Fatalf("revoked limiter did not close connection: %d bytes, %v", n, err)
 		}
-		t.Logf("fixed: existing connection closed after SSPanel removed user: %v", err)
 	})
 }
 
@@ -201,6 +247,7 @@ func TestVisionRateLimitWithoutStats(t *testing.T) {
 }
 
 type visionTest struct {
+	dial                 func() *tls.Conn
 	controller           *Controller
 	conn                 *tls.Conn
 	userID               int
@@ -217,7 +264,7 @@ type visionOutbound struct {
 	session *atomic.Uint32
 }
 
-func (h visionOutbound) Dispatch(ctx context.Context, link *transport.Link) {
+func (h visionOutbound) Dispatch(ctx context.Context, link *buf.Link) {
 	h.session.Store(uint32(xctx.IDFromContext(ctx)))
 	h.Handler.Dispatch(ctx, link)
 }
@@ -440,14 +487,14 @@ func newVisionTest(t *testing.T, security string, tc visionCase) *visionTest {
 	if err != nil {
 		t.Fatal(err)
 	}
-	handler, err := core.CreateObject(server, built)
+	handler, err := proxyman.NewHandler(server.Ctx, built, server.Policy, server.Stats, core.NewOutboundProxy)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := c.removeOutbound(c.Tag); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.obm.AddHandler(context.Background(), visionOutbound{Handler: handler.(outbound.Handler), session: &fixture.outboundSession}); err != nil {
+	if err := c.obm.AddHandler(context.Background(), visionOutbound{Handler: handler, session: &fixture.outboundSession}); err != nil {
 		t.Fatal(err)
 	}
 	clientOutbound, err := json.Marshal(visionOutboundJSON("", nodePort, userUUID, clientStream))
@@ -458,23 +505,26 @@ func newVisionTest(t *testing.T, security string, tc visionCase) *visionTest {
 		"inbounds":[{"listen":"127.0.0.1","port":%d,"protocol":"dokodemo-door",
 		"settings":{"address":"127.0.0.1","port":%d,"network":"tcp"}}],
 		"outbounds":[%s]}`, clientPort, echo.Addr().(*net.TCPAddr).Port, clientOutbound), false)
-	logger := client.GetFeature((*applog.Instance)(nil)).(xlog.SeverityLogger)
+	logger := client.Logger
 	xlog.RegisterHandler(visionSpliceLog{SeverityLogger: logger, fixture: fixture})
 	t.Cleanup(func() { xlog.RegisterHandler(logger) })
 
-	conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", clientPort), 3*time.Second)
-	if err != nil {
-		t.Fatal(err)
+	fixture.dial = func() *tls.Conn {
+		conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", clientPort), 3*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = conn.Close() })
+		_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
+		roots := x509.NewCertPool()
+		roots.AddCert(keyPair.Leaf)
+		// An inner TLS 1.3 session is needed to trigger Vision's raw copy transition.
+		return tls.Client(conn, &tls.Config{
+			ServerName: sni, MinVersion: tls.VersionTLS13,
+			RootCAs: roots,
+		})
 	}
-	t.Cleanup(func() { _ = conn.Close() })
-	_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
-	roots := x509.NewCertPool()
-	roots.AddCert(keyPair.Leaf)
-	// An inner TLS 1.3 session is needed to trigger Vision's raw copy transition.
-	fixture.conn = tls.Client(conn, &tls.Config{
-		ServerName: sni, MinVersion: tls.VersionTLS13,
-		RootCAs: roots,
-	})
+	fixture.conn = fixture.dial()
 	return fixture
 }
 
@@ -540,14 +590,11 @@ func startVisionTestCore(t *testing.T, raw string, managed bool) *core.Instance 
 	if err != nil {
 		t.Fatal(err)
 	}
+	var custom core.EmbeddedDispatcher
 	if managed {
-		for i, app := range built.App {
-			if app.Type == "xray.app.dispatcher.Config" {
-				built.App[i] = serial.ToTypedMessage(&mydispatcher.Config{})
-			}
-		}
+		custom = new(mydispatcher.DefaultDispatcher)
 	}
-	instance, err := core.New(built)
+	instance, err := core.NewWithDispatcher(context.Background(), built, custom)
 	if err != nil {
 		t.Fatal(err)
 	}

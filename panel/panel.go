@@ -1,6 +1,7 @@
 package panel
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"sync"
@@ -12,7 +13,6 @@ import (
 	"github.com/xtls/xray-core/app/stats"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/infra/conf"
 
 	"github.com/HoshinoNeko/XrayR/api"
@@ -122,8 +122,8 @@ func (p *Panel) loadCore(panelConfig *Config) *core.Instance {
 		if data, err := os.ReadFile(panelConfig.OutboundConfigPath); err != nil {
 			log.Panicf("Failed to read Custom Outbound config file at: %s", panelConfig.OutboundConfigPath)
 		} else {
-			if err = json.Unmarshal(data, &coreCustomOutboundConfig); err != nil {
-				log.Panicf("Failed to unmarshal Custom Outbound config: %s", panelConfig.OutboundConfigPath)
+			if coreCustomOutboundConfig, err = parseCustomOutbounds(data); err != nil {
+				log.Panicf("Failed to parse custom outbound config at %s: %v", panelConfig.OutboundConfigPath, err)
 			}
 		}
 	}
@@ -144,7 +144,6 @@ func (p *Panel) loadCore(panelConfig *Config) *core.Instance {
 	config := &core.Config{
 		App: []*serial.TypedMessage{
 			serial.ToTypedMessage(coreLogConfig.Build()),
-			serial.ToTypedMessage(&mydispatcher.Config{}),
 			serial.ToTypedMessage(&stats.Config{}),
 			serial.ToTypedMessage(&proxyman.InboundConfig{}),
 			serial.ToTypedMessage(&proxyman.OutboundConfig{}),
@@ -155,12 +154,12 @@ func (p *Panel) loadCore(panelConfig *Config) *core.Instance {
 		Inbound:  inBoundConfig,
 		Outbound: outBoundConfig,
 	}
-	server, err := core.New(config)
+	dispatcher := new(mydispatcher.DefaultDispatcher)
+	server, err := core.NewWithDispatcher(context.Background(), config, dispatcher)
 	if err != nil {
 		log.Panicf("failed to create instance: %s", err)
 	}
 	// Static users are authenticated by their inbound protocol, not by panel data.
-	dispatcher := server.GetFeature(routing.DispatcherType()).(*mydispatcher.DefaultDispatcher)
 	for _, inbound := range inBoundConfig {
 		if err := dispatcher.Limiter.RegisterStaticInbound(inbound.Tag); err != nil {
 			log.Panicf("failed to register custom inbound: %s", err)

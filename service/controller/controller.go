@@ -10,13 +10,12 @@ import (
 	"time"
 
 	log "github.com/sirupsen/logrus"
+	"github.com/xtls/xray-core/app/outbound"
+	"github.com/xtls/xray-core/app/proxyman/inbound"
+	"github.com/xtls/xray-core/app/stats"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/task"
 	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/inbound"
-	"github.com/xtls/xray-core/features/outbound"
-	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/features/stats"
 
 	"github.com/HoshinoNeko/XrayR/api"
 	"github.com/HoshinoNeko/XrayR/app/mydispatcher"
@@ -48,9 +47,9 @@ type Controller struct {
 	limitedUsers    map[api.UserInfo]LimitInfo
 	warnedUsers     map[api.UserInfo]int
 	panelType       string
-	ibm             inbound.Manager
+	ibm             *inbound.Manager
 	obm             outbound.Manager
-	stm             stats.Manager
+	stm             *stats.Instance
 	dispatcher      *mydispatcher.DefaultDispatcher
 	portHopping     *porthopping.Manager
 	initErr         error
@@ -77,15 +76,15 @@ func New(server *core.Instance, client api.API, config *Config, panelType string
 		"Type": client.Describe().NodeType,
 		"ID":   client.Describe().NodeID,
 	})
-	dispatcher, ok := server.GetFeature(routing.DispatcherType()).(*mydispatcher.DefaultDispatcher)
+	dispatcher, ok := server.Dispatcher.(*mydispatcher.DefaultDispatcher)
 	controller := &Controller{
 		server:          server,
 		config:          config,
 		apiClient:       client,
 		panelType:       panelType,
-		ibm:             server.GetFeature(inbound.ManagerType()).(inbound.Manager),
-		obm:             server.GetFeature(outbound.ManagerType()).(outbound.Manager),
-		stm:             server.GetFeature(stats.ManagerType()).(stats.Manager),
+		ibm:             server.Inbound,
+		obm:             server.Outbound,
+		stm:             server.Stats,
 		dispatcher:      dispatcher,
 		portHopping:     porthopping.New(),
 		trafficBase:     make(map[string]trafficSnapshot),

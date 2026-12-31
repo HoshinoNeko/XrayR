@@ -864,13 +864,23 @@ func (c *APIClient) ParseSSPanelNodeInfo(nodeInfoResponse *NodeInfoResponse) (*a
 		transportProtocol = "tcp"
 	case "V2ray":
 		transportProtocol = nodeConfig.Network
+		if bool(nodeConfig.EnableVless) {
+			transportProtocol = strings.ToLower(transportProtocol)
+			if transportProtocol == "" || transportProtocol == "raw" {
+				transportProtocol = "tcp"
+			} else if transportProtocol == "websocket" {
+				transportProtocol = "ws"
+			} else if transportProtocol == "splithttp" {
+				transportProtocol = "xhttp"
+			}
+		}
 
 		tlsType := nodeConfig.Security
 		if tlsType == "tls" || tlsType == "xtls" {
 			enableTLS = true
 		}
 
-		if nodeConfig.EnableVless == "1" {
+		if bool(nodeConfig.EnableVless) {
 			enableVless = true
 		}
 	case "Trojan":

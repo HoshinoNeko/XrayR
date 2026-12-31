@@ -2,7 +2,7 @@ package mydispatcher
 
 import (
 	"github.com/xtls/xray-core/common/buf"
-	"github.com/xtls/xray-core/transport/pipe"
+	"github.com/xtls/xray-core/common/pipe"
 	"io"
 	"strings"
 	"testing"

@@ -1,0 +1,94 @@
+{
+  "node_response": {
+    "ret": 1,
+    "data": {
+      "node_speedlimit": 0,
+      "sort": 11,
+      "server": "node.example.com",
+      "custom_config": {
+        "enable_vless": 1,
+        "network": "ws",
+        "security": "tls",
+        "flow": "",
+        "offset_port_node": "443",
+        "offset_port_user": "443",
+        "host": "cover.example.com",
+        "path": "/vless-test",
+        "servicename": "vless-test"
+      },
+      "type": "test",
+      "version": "2026.9.0",
+      "enabled": true
+    }
+  },
+  "user_response": {
+    "ret": 1,
+    "data": [
+      {
+        "id": 1,
+        "node_speedlimit": 0,
+        "node_iplimit": 0,
+        "uuid": "123e4567-e89b-42d3-a456-426614174000",
+        "alive_ip": 0
+      }
+    ]
+  },
+  "client_outbound": {
+    "protocol": "vless",
+    "settings": {
+      "address": "node.example.com",
+      "port": 443,
+      "id": "123e4567-e89b-42d3-a456-426614174000",
+      "encryption": "none"
+    },
+    "tag": "Example",
+    "streamSettings": {
+      "network": "ws",
+      "security": "tls",
+      "tlsSettings": {
+        "serverName": "cover.example.com"
+      },
+      "wsSettings": {
+        "path": "/vless-test",
+        "host": "cover.example.com"
+      }
+    }
+  },
+  "clash_proxy": {
+    "name": "Example",
+    "type": "vless",
+    "server": "node.example.com",
+    "port": 443,
+    "uuid": "123e4567-e89b-42d3-a456-426614174000",
+    "network": "ws",
+    "tls": true,
+    "udp": true,
+    "servername": "cover.example.com",
+    "skip-cert-verify": false,
+    "ws-opts": {
+      "path": "/vless-test",
+      "headers": {
+        "Host": "cover.example.com"
+      }
+    }
+  },
+  "singbox_outbound": {
+    "type": "vless",
+    "tag": "Example",
+    "server": "node.example.com",
+    "server_port": 443,
+    "uuid": "123e4567-e89b-42d3-a456-426614174000",
+    "tls": {
+      "enabled": true,
+      "server_name": "cover.example.com",
+      "insecure": false
+    },
+    "transport": {
+      "type": "ws",
+      "path": "/vless-test",
+      "headers": {
+        "Host": "cover.example.com"
+      }
+    }
+  }
+}
