@@ -26,6 +26,7 @@ type Config struct {
 	SpeedLimit          float64 `mapstructure:"SpeedLimit"`
 	DeviceLimit         int     `mapstructure:"DeviceLimit"`
 	RuleListPath        string  `mapstructure:"RuleListPath"`
+	EnableNodePush      bool    `mapstructure:"EnableNodePush"`
 	DisableCustomConfig bool    `mapstructure:"DisableCustomConfig"`
 }
 

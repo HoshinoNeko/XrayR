@@ -11,7 +11,7 @@ esac
 go test -mod=readonly -tags "$tags" \
   ./common/mylego ./common/limiter ./common/porthopping \
   ./api/sspanel ./service/controller ./app/mydispatcher ./panel \
-  -run '^(TestVless.*|TestMinimal.*|TestCertMonitor.*|TestLazy.*|TestStaticInbound.*|TestReaddedUser.*|TestRemovedUser.*|TestExistingConnection.*|TestBufferedReader.*|TestSniffingTimeout.*|TestCustom.*|TestParseCustom.*|TestPanel.*|TestParsePorts.*|TestFirewallFamilies|TestDualStack.*|TestConcreteListener.*|TestInvalidConfiguration.*|TestResolveConfigPrecedence|TestGetNodeInfoHysteria2Contract|TestParseDisabledNode|TestSubtractTrafficAfterIdempotentRetry|TestKeepConnectUserLimitWinsOverLocalNodeLimit|TestTrafficMultipleFailuresDoNotDoubleBill|TestNodeConfigPortForms|TestNodeAndUsersAlwaysRefetchedForRecovery|Test_merge|Test_needRenewal|TestHysteriaBasicConnectivity|TestHysteriaLifecycleAndTCPForwarding)$' \
+  -run '^(TestVless.*|TestMinimal.*|TestCertMonitor.*|TestLazy.*|TestStaticInbound.*|TestReaddedUser.*|TestRemovedUser.*|TestExistingConnection.*|TestBufferedReader.*|TestSniffingTimeout.*|TestCustom.*|TestParseCustom.*|TestPanel.*|TestParsePorts.*|TestFirewallFamilies|TestDualStack.*|TestConcreteListener.*|TestInvalidConfiguration.*|TestResolveConfigPrecedence|TestGetNodeInfoHysteria2Contract|TestParseDisabledNode|TestSubtractTrafficAfterIdempotentRetry|TestKeepConnectUserLimitWinsOverLocalNodeLimit|TestTrafficMultipleFailuresDoNotDoubleBill|TestNodeConfigPortForms|TestNodePush.*|TestNodeAndUsersAlwaysRefetchedForRecovery|Test_merge|Test_needRenewal|TestHysteriaBasicConnectivity|TestHysteriaLifecycleAndTCPForwarding)$' \
   -count=1 -timeout=120s
 
 # Protocol-level large datagrams are independent of host UDP size limits.
