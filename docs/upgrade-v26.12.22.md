@@ -51,6 +51,6 @@ Core 独立运行保留原生分发器。XrayR 通过 `NewWithDispatcher` 为各
 ## 发布顺序和回滚
 
 1. 先将定制 Core 提交推到 HoshinoNeko/Xray-core，核对远端 SHA。Core 的开发工作树可能将 origin 指向 XTLS，务必确认目标。禁止改写官方标签。
-2. 在无 Git URL 重写和本地 replace 的干净环境，使用新的 GOMODCACHE 运行 `go mod download` 和 `go mod verify`。本地已用全新缓存和本地 Git 作为源验证两项校验和。公网下载及公共校验服务仍待上游提交可见后复验。
-3. 推送 XrayR 和面板各自的审核分支，执行远程 Actions、仓库 Dockerfile 的完整多阶段构建和镜像检查。处理面板依赖告警。发布前更新 XrayR 的 `cmd/version.go` 和工作流引用的发行说明。当前升级分支尚未分配新版本号。
+2. 在无 Git URL 重写和本地 replace 的干净环境，使用新的 GOMODCACHE 运行 `go mod download` 和 `go mod verify`。本地已用全新缓存和本地 Git 作为源验证两项校验和。推送后已通过公共 Go 代理在空缓存中下载定制 Core，核对源码和 go.mod 两项校验值，并在 XrayR 工作树完成 go mod verify。
+3. XrayR v0.9.9 的标签触发构建与发布。检查 Actions 中的跨平台构建、回归和镜像任务。面板订阅改动独立维护，未随此标签发布。
 4. 先灰度一台节点，核对面板账单和撤销效果。回退前确认最后一批流量上报成功，保留旧二进制、配置和证书。回退 XrayR 至 v0.9.8 时同时还原原配置和旧 Core 依赖，不混用新旧配置。面板不涉及数据库迁移。回退面板前先确认使用新入口的客户端已迁往可用订阅，新版 Core 不能直接读取旧 VLESS 嵌套出站。

@@ -56,7 +56,7 @@ jobs:
                 throw new Error(`Refusing to overwrite existing release ${tag}`);
               }
             } else {
-              const notes = require('node:fs').readFileSync('docs/release-v0.9.8.md', 'utf8').trim();
+              const notes = require('node:fs').readFileSync(`docs/release-${tag}.md`, 'utf8').trim();
               ({data: release} = await github.rest.repos.createRelease({
                 ...context.repo,
                 tag_name: tag,
