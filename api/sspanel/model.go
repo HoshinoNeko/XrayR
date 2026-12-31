@@ -27,7 +27,7 @@ type CustomConfig struct {
 	Host           string           `json:"host"`
 	Method         string           `json:"method"`
 	TLS            string           `json:"tls"`
-	EnableVless    string           `json:"enable_vless"`
+	EnableVless    VlessFlag        `json:"enable_vless"`
 	Network        string           `json:"network"`
 	Security       string           `json:"security"`
 	Path           string           `json:"path"`
@@ -41,6 +41,23 @@ type CustomConfig struct {
 	EnableREALITY  bool             `json:"enable_reality"`
 	RealityOpts    *REALITYConfig   `json:"reality-opts"`
 	Hysteria2      *Hysteria2Config `json:"hysteria2"`
+}
+
+// VlessFlag accepts the three enabled values used by SSPanel custom_config.
+// Other values retain the default VMess behavior.
+type VlessFlag bool
+
+func (f *VlessFlag) UnmarshalJSON(raw []byte) error {
+	// Compare number tokens exactly, matching PHP's strict integer check.
+	*f = string(raw) == "true" || string(raw) == "1"
+	if len(raw) > 0 && raw[0] == '"' {
+		var value string
+		if err := json.Unmarshal(raw, &value); err != nil {
+			return err
+		}
+		*f = value == "1"
+	}
+	return nil
 }
 
 // PortString accepts both JSON integer and string ports used by panel editors.

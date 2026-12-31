@@ -1,6 +1,7 @@
 package controller_test
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/signal"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/HoshinoNeko/XrayR/api"
 	"github.com/HoshinoNeko/XrayR/api/sspanel"
+	"github.com/HoshinoNeko/XrayR/app/mydispatcher"
 	_ "github.com/HoshinoNeko/XrayR/cmd/distro/all"
 	"github.com/HoshinoNeko/XrayR/common/mylego"
 	. "github.com/HoshinoNeko/XrayR/service/controller"
@@ -39,11 +41,11 @@ func TestController(t *testing.T) {
 	// 		serial.ToTypedMessage(&stats.Config{}),
 	// 	}}
 
-	server, err := core.New(config)
-	defer server.Close()
+	server, err := core.NewWithDispatcher(context.Background(), config, new(mydispatcher.DefaultDispatcher))
 	if err != nil {
-		t.Errorf("failed to create instance: %s", err)
+		t.Fatalf("failed to create instance: %s", err)
 	}
+	defer server.Close()
 	if err = server.Start(); err != nil {
 		t.Errorf("Failed to start instance: %s", err)
 	}

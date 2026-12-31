@@ -1,0 +1,48 @@
+{
+  "log": {
+    "access": "none",
+    "loglevel": "error"
+  },
+  "dns": {
+    "servers": [
+      {
+        "address": "1.1.1.1"
+      }
+    ]
+  },
+  "inbounds": [
+    {
+      "protocol": "socks",
+      "settings": {
+        "udp": true
+      },
+      "port": 7892,
+      "listen": "127.0.0.1"
+    },
+    {
+      "protocol": "http",
+      "settings": {},
+      "port": 7893,
+      "listen": "127.0.0.1"
+    }
+  ],
+  "outbounds": [
+    {
+      "protocol": "vless",
+      "settings": {
+        "address": "node.example.com",
+        "port": 443,
+        "id": "123e4567-e89b-42d3-a456-426614174000",
+        "encryption": "none"
+      },
+      "tag": "Example",
+      "streamSettings": {
+        "network": "tcp",
+        "security": "tls",
+        "tlsSettings": {
+          "serverName": "tls.example.com"
+        }
+      }
+    }
+  ]
+}

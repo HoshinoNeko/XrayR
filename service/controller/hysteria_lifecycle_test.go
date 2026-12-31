@@ -27,7 +27,6 @@ import (
 	_ "github.com/HoshinoNeko/XrayR/cmd/distro/all"
 	"github.com/HoshinoNeko/XrayR/common/mylego"
 	xnet "github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/infra/conf"
 )
@@ -106,12 +105,7 @@ func testHysteriaLifecycle(t *testing.T, mode string, sizes ...int) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for i, item := range built.App {
-		if item.Type == "xray.app.dispatcher.Config" {
-			built.App[i] = serial.ToTypedMessage(&mydispatcher.Config{})
-		}
-	}
-	server, err := core.New(built)
+	server, err := core.NewWithDispatcher(context.Background(), built, new(mydispatcher.DefaultDispatcher))
 	if err != nil {
 		t.Fatal(err)
 	}

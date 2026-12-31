@@ -1,0 +1,122 @@
+{
+  "outbounds": [
+    {
+      "protocol": "hysteria",
+      "settings": {
+        "version": 2,
+        "address": "hy2.test",
+        "port": 443
+      },
+      "tag": "HY2",
+      "streamSettings": {
+        "network": "hysteria",
+        "security": "tls",
+        "hysteriaSettings": {
+          "version": 2,
+          "auth": "123e4567-e89b-42d3-a456-426614174000"
+        },
+        "finalmask": {
+          "udp": [
+            {
+              "type": "salamander",
+              "settings": {
+                "password": "test-only"
+              }
+            },
+            {
+              "type": "udphop",
+              "settings": {
+                "mode": "intervalremote",
+                "interval": 30,
+                "remotePorts": "20000-20010"
+              }
+            }
+          ]
+        },
+        "tlsSettings": {
+          "serverName": "hy2.test",
+          "alpn": [
+            "h3"
+          ],
+          "pinnedPeerCertSha256": ""
+        }
+      }
+    },
+    {
+      "protocol": "shadowsocks",
+      "settings": {
+        "address": "ss.test",
+        "port": 12345,
+        "method": "aes-128-gcm",
+        "password": "example-test-password"
+      },
+      "tag": "SS"
+    },
+    {
+      "protocol": "shadowsocks",
+      "settings": {
+        "address": "ss2022.test",
+        "port": 443,
+        "method": "2022-blake3-aes-128-gcm",
+        "password": "YmMzNzVhNGYyN2I3NWQ3ZA=="
+      },
+      "tag": "SS2022"
+    },
+    {
+      "protocol": "trojan",
+      "settings": {
+        "address": "trojan.test",
+        "port": 443,
+        "password": "123e4567-e89b-42d3-a456-426614174000"
+      },
+      "tag": "Trojan",
+      "streamSettings": {
+        "network": "grpc",
+        "security": "tls",
+        "tlsSettings": {
+          "serverName": "trojan.test"
+        },
+        "grpcSettings": {
+          "serviceName": "sample"
+        }
+      }
+    },
+    {
+      "protocol": "vless",
+      "settings": {
+        "address": "vless.test",
+        "port": 443,
+        "id": "123e4567-e89b-42d3-a456-426614174000",
+        "encryption": "none"
+      },
+      "tag": "VLESS",
+      "streamSettings": {
+        "network": "tcp",
+        "security": "tls",
+        "tlsSettings": {
+          "serverName": "vless.test"
+        }
+      }
+    },
+    {
+      "protocol": "vmess",
+      "settings": {
+        "address": "vmess.test",
+        "port": 443,
+        "id": "123e4567-e89b-42d3-a456-426614174000"
+      },
+      "tag": "VMess",
+      "streamSettings": {
+        "network": "ws",
+        "security": "tls",
+        "tlsSettings": {
+          "serverName": "vmess.test"
+        },
+        "wsSettings": {
+          "host": "vmess.test",
+          "path": "/proxy"
+        }
+      }
+    }
+  ]
+}

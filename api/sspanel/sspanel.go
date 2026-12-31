@@ -47,6 +47,9 @@ type APIClient struct {
 	trafficPending      []UserTraffic
 	trafficReportID     string
 	trafficConfirmed    []UserTraffic
+	pushConfig          pushConfig
+	push                *pushSession
+	lastOnlineAt        time.Time
 	version             string
 	eTags               map[string]string
 }
@@ -80,6 +83,7 @@ func New(apiConfig *api.Config) *APIClient {
 
 	return &APIClient{
 		client:              client,
+		pushConfig:          pushConfig{local: apiConfig.EnableNodePush},
 		NodeID:              apiConfig.NodeID,
 		Key:                 apiConfig.Key,
 		APIHost:             apiConfig.APIHost,
@@ -197,9 +201,10 @@ func (c *APIClient) GetNodeInfo() (nodeInfo *api.NodeInfo, err error) {
 	}
 
 	// determine ssPanel version, if disable custom config or version < 2021.11, then use old api
-	c.version = nodeInfoResponse.Version
+	c.version = strings.TrimPrefix(strings.TrimSpace(nodeInfoResponse.Version), "v")
 	// Disabling a node must work even if its newly saved protocol config is invalid.
 	if nodeInfoResponse.Enabled != nil && !*nodeInfoResponse.Enabled {
+		c.configurePush(nodeInfoResponse)
 		return &api.NodeInfo{Disabled: true, NodeID: c.NodeID, NodeType: c.NodeType}, nil
 	}
 	var isExpired bool
@@ -239,6 +244,7 @@ func (c *APIClient) GetNodeInfo() (nodeInfo *api.NodeInfo, err error) {
 		res, _ := json.Marshal(nodeInfoResponse)
 		return nil, fmt.Errorf("parse node info failed: %s, \nError: %s", string(res), err)
 	}
+	c.configurePush(nodeInfoResponse)
 	nodeInfo.Disabled = nodeInfoResponse.Enabled != nil && !*nodeInfoResponse.Enabled
 
 	return nodeInfo, nil
@@ -246,6 +252,11 @@ func (c *APIClient) GetNodeInfo() (nodeInfo *api.NodeInfo, err error) {
 
 // GetUserList will pull user form ssPanel
 func (c *APIClient) GetUserList() (UserList *[]api.UserInfo, err error) {
+	if c.push != nil {
+		if users, ok := c.pushedUsers(); ok {
+			return users, nil
+		}
+	}
 	path := "/mod_mu/users"
 	res, err := c.client.R().
 		SetQueryParam("node_id", strconv.Itoa(c.NodeID)).
@@ -314,8 +325,6 @@ func (c *APIClient) ReportNodeOnlineUsers(onlineUserList *[]api.OnlineUser) erro
 		data[i] = OnlineUser{UID: user.UID, IP: user.IP}
 		reportOnline[user.UID]++ // will start from 1 if key doesn’t exist
 	}
-	c.LastReportOnline = reportOnline // Update LastReportOnline
-
 	postData := &PostData{Data: data}
 	path := "/mod_mu/users/aliveip"
 	res, err := c.client.R().
@@ -330,6 +339,8 @@ func (c *APIClient) ReportNodeOnlineUsers(onlineUserList *[]api.OnlineUser) erro
 		return err
 	}
 
+	c.LastReportOnline = reportOnline
+	c.lastOnlineAt = time.Now()
 	return nil
 }
 
@@ -504,6 +515,9 @@ func (c *APIClient) ParseV2rayNodeResponse(nodeInfoResponse *NodeInfoResponse) (
 	}
 	// nodeInfo.RawServerString = strings.ToLower(nodeInfo.RawServerString)
 	serverConf := strings.Split(nodeInfoResponse.RawServerString, ";")
+	if len(serverConf) < 6 {
+		return nil, errors.New("incomplete legacy V2Ray server configuration")
+	}
 
 	parsedPort, err := strconv.ParseInt(serverConf[1], 10, 32)
 	if err != nil {
@@ -533,7 +547,7 @@ func (c *APIClient) ParseV2rayNodeResponse(nodeInfoResponse *NodeInfoResponse) (
 	for _, item := range extraServerConf {
 		conf := strings.Split(item, "=")
 		key := conf[0]
-		if key == "" {
+		if key == "" || len(conf) < 2 {
 			continue
 		}
 		value := conf[1]
@@ -769,12 +783,19 @@ func (c *APIClient) ParseTrojanNodeResponse(nodeInfoResponse *NodeInfoResponse) 
 // ParseUserListResponse parse the response for the given node info format
 func (c *APIClient) ParseUserListResponse(userInfoResponse *[]UserResponse) (*[]api.UserInfo, error) {
 	c.access.Lock()
-	// Clear Last report log
+	pushed := c.push != nil
+
+	// Pushes may arrive several times between device reports.
 	defer func() {
-		c.LastReportOnline = make(map[int]int)
+		if !pushed {
+			c.LastReportOnline = make(map[int]int)
+		}
 		c.access.Unlock()
 	}()
 
+	if pushed && time.Since(c.lastOnlineAt) >= 90*time.Second {
+		clear(c.LastReportOnline)
+	}
 	var deviceLimit, localDeviceLimit = 0, 0
 	var speedLimit uint64 = 0
 	var userList []api.UserInfo
@@ -864,13 +885,23 @@ func (c *APIClient) ParseSSPanelNodeInfo(nodeInfoResponse *NodeInfoResponse) (*a
 		transportProtocol = "tcp"
 	case "V2ray":
 		transportProtocol = nodeConfig.Network
+		if bool(nodeConfig.EnableVless) {
+			transportProtocol = strings.ToLower(transportProtocol)
+			if transportProtocol == "" || transportProtocol == "raw" {
+				transportProtocol = "tcp"
+			} else if transportProtocol == "websocket" {
+				transportProtocol = "ws"
+			} else if transportProtocol == "splithttp" {
+				transportProtocol = "xhttp"
+			}
+		}
 
 		tlsType := nodeConfig.Security
 		if tlsType == "tls" || tlsType == "xtls" {
 			enableTLS = true
 		}
 
-		if nodeConfig.EnableVless == "1" {
+		if bool(nodeConfig.EnableVless) {
 			enableVless = true
 		}
 	case "Trojan":

@@ -4,11 +4,9 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/xtls/xray-core/app/stats"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/inbound"
-	"github.com/xtls/xray-core/features/outbound"
-	"github.com/xtls/xray-core/features/stats"
 	"github.com/xtls/xray-core/proxy"
 
 	"github.com/HoshinoNeko/XrayR/api"
@@ -26,35 +24,11 @@ func (c *Controller) removeOutbound(tag string) error {
 }
 
 func (c *Controller) addInbound(config *core.InboundHandlerConfig) error {
-	rawHandler, err := core.CreateObject(c.server, config)
-	if err != nil {
-		return err
-	}
-	handler, ok := rawHandler.(inbound.Handler)
-	if !ok {
-		return fmt.Errorf("not an InboundHandler: %s", err)
-	}
-	if err := c.ibm.AddHandler(context.Background(), handler); err != nil {
-		_ = handler.Close()
-		return err
-	}
-	return nil
+	return core.AddInboundHandler(c.server, config)
 }
 
 func (c *Controller) addOutbound(config *core.OutboundHandlerConfig) error {
-	rawHandler, err := core.CreateObject(c.server, config)
-	if err != nil {
-		return err
-	}
-	handler, ok := rawHandler.(outbound.Handler)
-	if !ok {
-		return fmt.Errorf("not an InboundHandler: %s", err)
-	}
-	if err := c.obm.AddHandler(context.Background(), handler); err != nil {
-		_ = handler.Close()
-		return err
-	}
-	return nil
+	return core.AddOutboundHandler(c.server, config)
 }
 
 func (c *Controller) addUsers(users []*protocol.User, tag string) error {
@@ -62,12 +36,7 @@ func (c *Controller) addUsers(users []*protocol.User, tag string) error {
 	if err != nil {
 		return fmt.Errorf("no such inbound tag: %s", err)
 	}
-	inboundInstance, ok := handler.(proxy.GetInbound)
-	if !ok {
-		return fmt.Errorf("handler %s has not implemented proxy.GetInbound", tag)
-	}
-
-	userManager, ok := inboundInstance.GetInbound().(proxy.UserManager)
+	userManager, ok := handler.Proxy.(proxy.UserManager)
 	if !ok {
 		return fmt.Errorf("handler %s has not implemented proxy.UserManager", tag)
 	}
@@ -100,14 +69,9 @@ func (c *Controller) removeUsers(users []string, tag string) error {
 	if err != nil {
 		return fmt.Errorf("no such inbound tag: %s", err)
 	}
-	inboundInstance, ok := handler.(proxy.GetInbound)
+	userManager, ok := handler.Proxy.(proxy.UserManager)
 	if !ok {
-		return fmt.Errorf("handler %s is not implement proxy.GetInbound", tag)
-	}
-
-	userManager, ok := inboundInstance.GetInbound().(proxy.UserManager)
-	if !ok {
-		return fmt.Errorf("handler %s is not implement proxy.UserManager", err)
+		return fmt.Errorf("handler %s has not implemented proxy.UserManager", tag)
 	}
 	for _, email := range users {
 		if userManager.GetUser(context.Background(), email) == nil {

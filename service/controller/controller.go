@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"maps"
@@ -10,13 +11,12 @@ import (
 	"time"
 
 	log "github.com/sirupsen/logrus"
+	"github.com/xtls/xray-core/app/outbound"
+	"github.com/xtls/xray-core/app/proxyman/inbound"
+	"github.com/xtls/xray-core/app/stats"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/task"
 	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/inbound"
-	"github.com/xtls/xray-core/features/outbound"
-	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/features/stats"
 
 	"github.com/HoshinoNeko/XrayR/api"
 	"github.com/HoshinoNeko/XrayR/app/mydispatcher"
@@ -48,9 +48,9 @@ type Controller struct {
 	limitedUsers    map[api.UserInfo]LimitInfo
 	warnedUsers     map[api.UserInfo]int
 	panelType       string
-	ibm             inbound.Manager
+	ibm             *inbound.Manager
 	obm             outbound.Manager
-	stm             stats.Manager
+	stm             *stats.Instance
 	dispatcher      *mydispatcher.DefaultDispatcher
 	portHopping     *porthopping.Manager
 	initErr         error
@@ -65,6 +65,11 @@ type Controller struct {
 	logger          *log.Entry
 }
 
+// NodePush is optional. All other panels keep their existing polling lifecycle.
+type nodePushClient interface {
+	SetNodePushHandler(func(context.Context, bool))
+}
+
 type periodicTask struct {
 	tag string
 	*task.Periodic
@@ -77,15 +82,15 @@ func New(server *core.Instance, client api.API, config *Config, panelType string
 		"Type": client.Describe().NodeType,
 		"ID":   client.Describe().NodeID,
 	})
-	dispatcher, ok := server.GetFeature(routing.DispatcherType()).(*mydispatcher.DefaultDispatcher)
+	dispatcher, ok := server.Dispatcher.(*mydispatcher.DefaultDispatcher)
 	controller := &Controller{
 		server:          server,
 		config:          config,
 		apiClient:       client,
 		panelType:       panelType,
-		ibm:             server.GetFeature(inbound.ManagerType()).(inbound.Manager),
-		obm:             server.GetFeature(outbound.ManagerType()).(outbound.Manager),
-		stm:             server.GetFeature(stats.ManagerType()).(stats.Manager),
+		ibm:             server.Inbound,
+		obm:             server.Outbound,
+		stm:             server.Stats,
 		dispatcher:      dispatcher,
 		portHopping:     porthopping.New(),
 		trafficBase:     make(map[string]trafficSnapshot),
@@ -189,6 +194,9 @@ func (c *Controller) startPeriodicTasks() error {
 	)
 
 	c.stateMu.Lock()
+	if client, ok := c.apiClient.(nodePushClient); ok {
+		client.SetNodePushHandler(c.onNodePush)
+	}
 	c.syncCertMonitorLocked()
 	c.stateMu.Unlock()
 
@@ -212,6 +220,9 @@ func (c *Controller) Close() error {
 	c.stateMu.Lock()
 	defer c.stateMu.Unlock()
 	c.closed = true
+	if client, ok := c.apiClient.(nodePushClient); ok {
+		client.SetNodePushHandler(nil)
+	}
 	c.syncCertMonitorLocked()
 	c.portHopping.Remove()
 	_ = c.DeleteInboundLimiter(c.Tag)
@@ -231,6 +242,16 @@ func (c *Controller) nodeInfoMonitor() (err error) {
 	if time.Since(c.startAt) < time.Duration(c.config.UpdatePeriodic)*time.Second {
 		return nil
 	}
+	return c.syncNode(context.Background(), true)
+}
+
+func (c *Controller) onNodePush(ctx context.Context, config bool) {
+	if err := c.syncNode(ctx, config); err != nil {
+		c.logger.Printf("Apply NodePush: %v", err)
+	}
+}
+
+func (c *Controller) syncNode(ctx context.Context, config bool) (err error) {
 	c.stateMu.Lock()
 	releaseMemory := false
 	defer func() {
@@ -240,8 +261,16 @@ func (c *Controller) nodeInfoMonitor() (err error) {
 			debug.FreeOSMemory()
 		}
 	}()
-	if c.closed {
+	if c.closed || ctx.Err() != nil {
 		return nil
+	}
+	if !config && !c.suspended {
+		// A user delta should not trigger unrelated node and rule requests.
+		users, err := c.apiClient.GetUserList()
+		if err != nil {
+			return err
+		}
+		return c.applyUserList(users)
 	}
 
 	// First fetch Node Info
@@ -483,43 +512,43 @@ func (c *Controller) nodeInfoMonitor() (err error) {
 			return nil
 		}
 
-	} else {
-		var deleted, added []api.UserInfo
-		if usersChanged {
-			deleted, added = compareUserList(c.userList, newUserInfo)
-			if len(deleted) > 0 {
-				if err := c.flushTrafficCounters(); err != nil {
-					return err
-				}
-				deletedEmail := make([]string, len(deleted))
-				for i, u := range deleted {
-					deletedEmail[i] = fmt.Sprintf("%s|%s|%d", c.Tag, u.Email, u.UID)
-				}
-				err := c.removeUsers(deletedEmail, c.Tag)
-				if err != nil {
-					c.logger.Print(err)
-					return nil
-				}
-				for _, user := range deleted {
-					delete(c.limitedUsers, user)
-					delete(c.warnedUsers, user)
-				}
-			}
-			if len(added) > 0 {
-				if err := c.UpdateInboundLimiter(c.Tag, &added); err != nil {
-					c.logger.Print(err)
-					return nil
-				}
-				err = c.addNewUser(&added, c.nodeInfo)
-				if err != nil {
-					c.logger.Print(err)
-					return nil
-				}
-			}
-		}
-		c.logger.Printf("%d user deleted, %d user added", len(deleted), len(added))
+	} else if usersChanged {
+		return c.applyUserList(newUserInfo)
 	}
 	c.userList = newUserInfo
+	return nil
+}
+
+// Polling and push share the same settlement, revocation and limiter updates.
+// The caller holds stateMu and only commits a successfully applied list.
+func (c *Controller) applyUserList(users *[]api.UserInfo) error {
+	deleted, added := compareUserList(c.userList, users)
+	if len(deleted) > 0 {
+		if err := c.flushTrafficCounters(); err != nil {
+			return err
+		}
+		emails := make([]string, len(deleted))
+		for i, u := range deleted {
+			emails[i] = c.buildUserTag(&u)
+		}
+		if err := c.removeUsers(emails, c.Tag); err != nil {
+			return err
+		}
+		for _, user := range deleted {
+			delete(c.limitedUsers, user)
+			delete(c.warnedUsers, user)
+		}
+	}
+	if len(added) > 0 {
+		if err := c.UpdateInboundLimiter(c.Tag, &added); err != nil {
+			return err
+		}
+		if err := c.addNewUser(&added, c.nodeInfo); err != nil {
+			return err
+		}
+	}
+	c.logger.Printf("%d user deleted, %d user added", len(deleted), len(added))
+	c.userList = users
 	return nil
 }
 

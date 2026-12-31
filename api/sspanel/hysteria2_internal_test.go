@@ -73,3 +73,66 @@ func TestKeepConnectUserLimitWinsOverLocalNodeLimit(t *testing.T) {
 		t.Fatalf("expected exhausted user to retain 1 Mbps limit, got %#v", *users)
 	}
 }
+
+func TestVlessFlagMatchesPanelSubscriptionValues(t *testing.T) {
+	for _, tc := range []struct {
+		raw  string
+		want bool
+	}{
+		{`{}`, false},
+		{`{"enable_vless":0}`, false},
+		{`{"enable_vless":"0"}`, false},
+		{`{"enable_vless":false}`, false},
+		{`{"enable_vless":"true"}`, false},
+		{`{"enable_vless":"\u0031"}`, true},
+		{`{"enable_vless":null}`, false},
+		{`{"enable_vless":1}`, true},
+		{`{"enable_vless":"1"}`, true},
+		{`{"enable_vless":true}`, true},
+	} {
+		var config CustomConfig
+		if err := json.Unmarshal([]byte(tc.raw), &config); err != nil {
+			t.Fatalf("unmarshal %s: %v", tc.raw, err)
+		}
+		if bool(config.EnableVless) != tc.want {
+			t.Fatalf("enable_vless %s: got %v, want %v", tc.raw, config.EnableVless, tc.want)
+		}
+		var settings map[string]any
+		if err := json.Unmarshal([]byte(tc.raw), &settings); err != nil {
+			t.Fatal(err)
+		}
+		settings["offset_port_node"] = "443"
+		settings["network"] = "tcp"
+		settings["flow"] = "xtls-rprx-vision"
+		custom, err := json.Marshal(settings)
+		if err != nil {
+			t.Fatal(err)
+		}
+		client := New(&api.Config{NodeType: "V2ray"})
+		node, err := client.ParseSSPanelNodeInfo(&NodeInfoResponse{Sort: 11, CustomConfig: custom})
+		if err != nil {
+			t.Fatalf("parse %s: %v", tc.raw, err)
+		}
+		if node.EnableVless != tc.want || node.VlessFlow != "xtls-rprx-vision" {
+			t.Fatalf("node %s: unexpected VLESS/flow %#v", tc.raw, node)
+		}
+	}
+}
+
+func TestVlessTransportDefaultsAndAliases(t *testing.T) {
+	for _, tc := range []struct{ network, want string }{
+		{"", "tcp"}, {"raw", "tcp"}, {"websocket", "ws"}, {"WS", "ws"}, {"splithttp", "xhttp"},
+	} {
+		raw, err := json.Marshal(map[string]any{"enable_vless": 1, "offset_port_node": "443", "network": tc.network})
+		if err != nil {
+			t.Fatal(err)
+		}
+		node, err := New(&api.Config{NodeType: "V2ray"}).ParseSSPanelNodeInfo(&NodeInfoResponse{Sort: 11, CustomConfig: raw})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if node.TransportProtocol != tc.want {
+			t.Fatalf("network %q: got %q, want %q", tc.network, node.TransportProtocol, tc.want)
+		}
+	}
+}

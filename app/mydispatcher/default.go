@@ -9,23 +9,22 @@ import (
 	"sync"
 	"time"
 
+	"github.com/xtls/xray-core/app/dns/types"
+	"github.com/xtls/xray-core/app/outbound"
+	"github.com/xtls/xray-core/app/policy"
+	"github.com/xtls/xray-core/app/router"
+	routingSession "github.com/xtls/xray-core/app/router/session"
+	"github.com/xtls/xray-core/app/stats"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/dns"
-	"github.com/xtls/xray-core/features/outbound"
-	"github.com/xtls/xray-core/features/policy"
-	"github.com/xtls/xray-core/features/routing"
-	routingSession "github.com/xtls/xray-core/features/routing/session"
-	"github.com/xtls/xray-core/features/stats"
 	"github.com/xtls/xray-core/proxy/hysteria/account"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
 
 	"github.com/HoshinoNeko/XrayR/common/limiter"
 	"github.com/HoshinoNeko/XrayR/common/rule"
@@ -165,46 +164,22 @@ func (r *cachedReader) Interrupt() {
 
 // DefaultDispatcher is a default implementation of Dispatcher.
 type DefaultDispatcher struct {
-	ohm         outbound.Manager
-	router      routing.Router
-	policy      policy.Manager
-	stats       stats.Manager
-	dns         dns.Client
+	ohm    outbound.Manager
+	router *router.Router
+	policy interface{ ForLevel(uint32) policy.Session }
+	stats  *stats.Instance
+
 	fdns        dns.FakeDNSEngine
 	Limiter     *limiter.Limiter
 	RuleManager *rule.Manager
 }
 
-func init() {
-	common.Must(common.RegisterConfig((*Config)(nil), func(ctx context.Context, config interface{}) (interface{}, error) {
-		d := new(DefaultDispatcher)
-		if err := core.RequireFeatures(ctx, func(om outbound.Manager, router routing.Router, pm policy.Manager, sm stats.Manager, dc dns.Client) error {
-			core.OptionalFeatures(ctx, func(fdns dns.FakeDNSEngine) {
-				d.fdns = fdns
-			})
-			return d.Init(config.(*Config), om, router, pm, sm, dc)
-		}); err != nil {
-			return nil, err
-		}
-		return d, nil
-	}))
-}
-
-// Init initializes DefaultDispatcher.
-func (d *DefaultDispatcher) Init(config *Config, om outbound.Manager, router routing.Router, pm policy.Manager, sm stats.Manager, dns dns.Client) error {
-	d.ohm = om
-	d.router = router
-	d.policy = pm
-	d.stats = sm
+// Init connects this instance's dispatcher before Core constructs any handlers.
+func (d *DefaultDispatcher) Init(s *core.Instance) error {
+	d.ohm, d.router, d.policy, d.stats, d.fdns = s.Outbound, s.Router, s.Policy, s.Stats, s.FakeDNS
 	d.Limiter = limiter.New()
 	d.RuleManager = rule.New()
-	d.dns = dns
 	return nil
-}
-
-// Type implements common.HasType.
-func (*DefaultDispatcher) Type() interface{} {
-	return routing.DispatcherType()
 }
 
 // Start implements common.Runnable.
@@ -217,17 +192,30 @@ func (*DefaultDispatcher) Close() error {
 	return nil
 }
 
-func (d *DefaultDispatcher) getLink(ctx context.Context) (*transport.Link, *transport.Link, error) {
+// requiresUserPath reports whether the connection needs XrayR's user checks
+// or accounting. Keep this in sync with getLink and decorateDispatchLink.
+func (d *DefaultDispatcher) requiresUserPath(inbound *session.Inbound) bool {
+	if inbound == nil || inbound.User == nil || inbound.User.Email == "" {
+		return false
+	}
+	if !d.Limiter.IsStaticInbound(inbound.Tag) {
+		return true
+	}
+	p := d.policy.ForLevel(inbound.User.Level)
+	return p.Stats.UserUplink || p.Stats.UserDownlink
+}
+
+func (d *DefaultDispatcher) getLink(ctx context.Context) (*buf.Link, *buf.Link, error) {
 	opt := pipe.OptionsFromContext(ctx)
 	uplinkReader, uplinkWriter := pipe.New(opt...)
 	downlinkReader, downlinkWriter := pipe.New(opt...)
 
-	inboundLink := &transport.Link{
+	inboundLink := &buf.Link{
 		Reader: downlinkReader,
 		Writer: uplinkWriter,
 	}
 
-	outboundLink := &transport.Link{
+	outboundLink := &buf.Link{
 		Reader: uplinkReader,
 		Writer: downlinkWriter,
 	}
@@ -238,6 +226,7 @@ func (d *DefaultDispatcher) getLink(ctx context.Context) (*transport.Link, *tran
 		user = sessionInbound.User
 	}
 
+	// Keep these wrapper conditions in sync with requiresUserPath.
 	if user != nil && len(user.Email) > 0 {
 		managed := !d.Limiter.IsStaticInbound(sessionInbound.Tag)
 		if managed {
@@ -314,7 +303,7 @@ func (d *DefaultDispatcher) shouldOverride(ctx context.Context, result SniffResu
 }
 
 // Dispatch implements routing.Dispatcher.
-func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destination) (*transport.Link, error) {
+func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destination) (*buf.Link, error) {
 	if !destination.IsValid() {
 		panic("Dispatcher: Invalid destination.")
 	}
@@ -366,7 +355,7 @@ func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destin
 }
 
 // DispatchLink implements routing.Dispatcher.
-func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.Destination, outbound *transport.Link) error {
+func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.Destination, outbound *buf.Link) error {
 	if !destination.IsValid() {
 		return newError("Dispatcher: Invalid destination.")
 	}
@@ -418,8 +407,9 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 
 // decorateDispatchLink applies the same per-user accounting and limiting used by
 // Dispatch to links supplied directly by inbounds such as Hysteria 2.
-func (d *DefaultDispatcher) decorateDispatchLink(ctx context.Context, link *transport.Link) error {
+func (d *DefaultDispatcher) decorateDispatchLink(ctx context.Context, link *buf.Link) error {
 	inbound := session.InboundFromContext(ctx)
+	// Keep these wrapper conditions in sync with requiresUserPath.
 	if inbound == nil || inbound.User == nil || inbound.User.Email == "" {
 		return nil
 	}
@@ -513,7 +503,7 @@ func sniffer(ctx context.Context, cReader *cachedReader, metadataOnly bool, netw
 	return contentResult, contentErr
 }
 
-func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.Link, destination net.Destination) {
+func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *buf.Link, destination net.Destination) {
 	var handler outbound.Handler
 
 	// Check if domain and protocol hit the rule
@@ -590,5 +580,10 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
 		log.Record(accessMessage)
 	}
 
+	if sessionInbound != nil && sessionInbound.CanSpliceCopy != 3 && d.requiresUserPath(sessionInbound) {
+		// Core's splice shortcut bypasses user accounting, rate limits and
+		// revocation checks. Vision still supports raw I/O through the link.
+		sessionInbound.CanSpliceCopy = 3
+	}
 	handler.Dispatch(ctx, link)
 }
